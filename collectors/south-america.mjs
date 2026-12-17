@@ -5,6 +5,15 @@ const WICKED_REFERER = 'https://bookings.wickedsouthamerica.com/relocations/';
 const WICKED_BOOKING_BASE = 'https://bookings.wickedsouthamerica.com/extras.php';
 const WICKED_ASSETS_BASE = 'https://bookings.wickedsouthamerica.com/relocations/';
 const IMOOVA_GQL_URL = 'https://api.imoova.com/graphql';
+const YETI_SUPABASE_URL = 'https://ozzmbuxgznilvudqqydz.supabase.co';
+// Publishable (anon) key embedded in https://yeticampers.com/deals/ — public by design.
+const YETI_SUPABASE_KEY = 'sb_publishable_5XGk9KvpTa4UHzPfY_anKA_Wtpmkh4X';
+const YETI_DEAL_URL = 'https://yeticampers.com/deal/';
+const YETI_VEHICLE_NAMES = {
+  nomad: 'Nomad 4x4 Camper',
+  xcape: 'Yeti XCape Trailer',
+  xcape_camper: 'XCape Camper',
+};
 
 const SA_CITY_COUNTRY = {
   santiago: 'CL',
@@ -240,6 +249,170 @@ export async function fetchImoovaSaOffers(todayIso, options = {}) {
   return out;
 }
 
+function addDaysIso(isoDate, days) {
+  const m = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function inclusiveDaysIso(startIso, endIso) {
+  const a = Date.parse(`${startIso}T00:00:00Z`);
+  const b = Date.parse(`${endIso}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  return Math.round((b - a) / 86400000) + 1;
+}
+
+// Mirrors the client-side pricing in yeticampers.com/_astro/deal-cliente.*.js:
+// sum the daily rate for every day of the trip (season comes from the month,
+// "corta" < 15 days vs "larga" >= 15), then apply desc_tarifa_pct.
+export function computeYetiDealPrice(deal, tarifas, temporadas, dias) {
+  const seasonByMonth = new Map();
+  for (const row of temporadas || []) {
+    const mes = Number(row?.mes);
+    if (mes >= 1 && mes <= 12 && row?.temporada) {
+      seasonByMonth.set(mes, String(row.temporada).toLowerCase());
+    }
+  }
+  const rateByKey = new Map();
+  for (const row of tarifas || []) {
+    const price = Number(row?.precio);
+    if (!Number.isFinite(price)) continue;
+    const key = [
+      String(row?.vehiculo || '').toLowerCase(),
+      String(row?.temporada || '').toLowerCase(),
+      String(row?.duracion || '').toLowerCase(),
+    ].join('|');
+    rateByKey.set(key, price);
+  }
+
+  const vehiculo = String(deal?.vehiculo || 'nomad').toLowerCase();
+  const duracion = dias >= 15 ? 'larga' : 'corta';
+  let total = 0;
+  for (let i = 0; i < dias; i++) {
+    const iso = addDaysIso(deal?.fecha_desde, i);
+    const month = Number(iso.slice(5, 7));
+    const season = seasonByMonth.get(month) || 'low';
+    const rate = rateByKey.get(`${vehiculo}|${season}|${duracion}`);
+    // The site falls back to 0 for a missing rate rather than dropping the deal.
+    total += Number.isFinite(rate) ? rate : 0;
+  }
+
+  const rawPct = Number(deal?.desc_tarifa_pct || 0);
+  const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+  return Math.round(total * (1 - pct / 100));
+}
+
+export function parseYetiRelocationOffer(item, options = {}) {
+  const todayIso = options.todayIso || new Date().toISOString().slice(0, 10);
+  const tarifas = Array.isArray(options.tarifas) ? options.tarifas : [];
+  const temporadas = Array.isArray(options.temporadas) ? options.temporadas : [];
+  if (!item || typeof item !== 'object' || item.activa !== true) return null;
+
+  const tipo = String(item.tipo || 'relocation').toLowerCase();
+  if (tipo !== 'relocation' && tipo !== 'flash') return null;
+
+  const origin = String(item.origen || '').trim();
+  const destination = String(item.destino || '').trim();
+  if (!origin || !destination) return null;
+  const isRoundtrip = normalizeCityKey(origin) === normalizeCityKey(destination);
+  if (isRoundtrip && !options.includeRoundtrips) return null;
+
+  const windowStart = String(item.fecha_desde || '').slice(0, 10);
+  const windowEnd = String(item.fecha_hasta || item.fecha_desde || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(windowStart) || !/^\d{4}-\d{2}-\d{2}$/.test(windowEnd)) return null;
+  if (windowEnd < windowStart) return null;
+
+  // fecha_desde..fecha_hasta is the range of possible departure dates, not the trip length.
+  const pickupDate = windowStart < todayIso ? todayIso : windowStart;
+  if (pickupDate > windowEnd) return null;
+
+  const windowDays = inclusiveDaysIso(windowStart, windowEnd);
+  const maxDays = item.dias_max == null ? windowDays : Number(item.dias_max);
+  const minDaysRaw = item.dias_min == null ? 1 : Number(item.dias_min);
+  if (!Number.isFinite(maxDays) || !Number.isFinite(minDaysRaw) || maxDays < 1 || windowDays < 1) return null;
+  const minDays = Math.max(1, Math.min(minDaysRaw, maxDays));
+  const safeMaxDays = Math.min(maxDays, 90);
+
+  // The site picks the cheapest duration between dias_min and dias_max.
+  let best = null;
+  for (let dias = minDays; dias <= safeMaxDays; dias++) {
+    const price = computeYetiDealPrice({ ...item, fecha_desde: pickupDate }, tarifas, temporadas, dias);
+    if (price == null || price <= 0) continue;
+    if (!best || price < best.price) best = { dias, price };
+  }
+  if (!best) return null;
+
+  const returnDate = addDaysIso(pickupDate, best.dias - 1);
+  if (!returnDate || returnDate < pickupDate) return null;
+
+  const offerId = String(item.id || '').trim();
+  if (!offerId) return null;
+
+  const currency = 'CLP';
+  const rawImg = String(item.foto_url || item.foto || '').trim();
+  const imageUrl = /^https:\/\//i.test(rawImg) ? rawImg : undefined;
+  const vehiculoKey = String(item.vehiculo || '').toLowerCase();
+
+  return {
+    source: 'yeticampers',
+    offer_id: offerId,
+    vehicle: YETI_VEHICLE_NAMES[vehiculoKey] || String(item.vehiculo || 'Yeti Camper').trim(),
+    origin,
+    origin_country: lookupSaCountry(origin, currency) || 'CL',
+    destination,
+    destination_country: lookupSaCountry(destination, currency) || 'CL',
+    pickup_date: pickupDate,
+    return_date: returnDate,
+    price: best.price,
+    currency,
+    booking_url: `${YETI_DEAL_URL}?id=${encodeURIComponent(offerId)}`,
+    image_url: imageUrl,
+    is_daily_price: false,
+    raw_json: JSON.stringify({ ...item, pickup_date: pickupDate, dias: best.dias, total_clp: best.price }),
+  };
+}
+
+async function yetiFetchJson(path, fetchImpl) {
+  const res = await fetchImpl(`${YETI_SUPABASE_URL}${path}`, {
+    headers: {
+      apikey: YETI_SUPABASE_KEY,
+      Authorization: `Bearer ${YETI_SUPABASE_KEY}`,
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Yeti Campers HTTP ${res.status} (${path.split('?')[0]}): ${text.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+export async function fetchYetiSaOffers(todayIso, options = {}) {
+  const safeTodayIso = /^\d{4}-\d{2}-\d{2}$/.test(String(todayIso || ''))
+    ? String(todayIso)
+    : new Date().toISOString().slice(0, 10);
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const [deals, tarifas, temporadas] = await Promise.all([
+    yetiFetchJson('/rest/v1/relocalizaciones_publicas?activa=eq.true&order=fecha_desde.asc&select=*', fetchImpl),
+    yetiFetchJson('/rest/v1/tarifas?select=*', fetchImpl),
+    yetiFetchJson('/rest/v1/temporadas?select=mes,nombre,temporada&order=mes', fetchImpl),
+  ]);
+  if (!Array.isArray(deals) || !Array.isArray(tarifas) || !Array.isArray(temporadas)) {
+    throw new Error('Yeti Campers returned an unexpected Supabase payload');
+  }
+  return deals
+    .map((item) => parseYetiRelocationOffer(item, {
+      todayIso: safeTodayIso,
+      tarifas,
+      temporadas,
+      includeRoundtrips: Boolean(options.includeRoundtrips),
+    }))
+    .filter(Boolean);
+}
+
 export async function collectSouthAmericaOffers(options = {}) {
   const todayIso = options.todayIso || new Date().toISOString().slice(0, 10);
   const includeRoundtrips = Boolean(options.includeRoundtrips);
@@ -248,9 +421,10 @@ export async function collectSouthAmericaOffers(options = {}) {
   const errors = [];
   const deactivateStaleSources = [];
 
-  const [wickedResult, imoovaResult] = await Promise.allSettled([
+  const [wickedResult, imoovaResult, yetiResult] = await Promise.allSettled([
     fetchWickedSaOffers({ todayIso, includeRoundtrips, fetchImpl }),
     fetchImoovaSaOffers(todayIso, { fetchImpl }),
+    fetchYetiSaOffers(todayIso, { includeRoundtrips, fetchImpl }),
   ]);
 
   let wickedOffers = [];
@@ -269,12 +443,22 @@ export async function collectSouthAmericaOffers(options = {}) {
     errors.push(`imoova_sa: ${imoovaResult.reason?.message || String(imoovaResult.reason)}`);
   }
 
-  const offers = [...wickedOffers, ...imoovaOffers];
+  let yetiOffers = [];
+  if (yetiResult.status === 'fulfilled') {
+    yetiOffers = yetiResult.value;
+    // Only mark yeticampers eligible for stale cleanup when upstream succeeded.
+    deactivateStaleSources.push('yeticampers');
+  } else {
+    errors.push(`yeticampers: ${yetiResult.reason?.message || String(yetiResult.reason)}`);
+  }
+
+  const offers = [...wickedOffers, ...imoovaOffers, ...yetiOffers];
   return {
     offers,
     stats: {
       wicked: wickedOffers.length,
       imoova: imoovaOffers.length,
+      yeti: yetiOffers.length,
       total: offers.length,
     },
     errors,
