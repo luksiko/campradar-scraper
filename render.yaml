@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: campradar-scraper
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: CAMPRADAR_INGEST_URL
+        value: https://campradar.org/api/internal/ingest-offers
+      - key: SCRAPER_SECRET
+        sync: false
+      - key: INGEST_SECRET
+        sync: false

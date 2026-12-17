@@ -1,0 +1,14 @@
+{
+  "name": "campradar-scraper-service",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency external scraper microservice for CampRadar regional relocation feeds",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check collectors/south-america.mjs"
+  }
+}
